@@ -149,7 +149,11 @@ def preservation_manifest(project: Path) -> dict:
                  ("diff", "--cached", "--name-only", "-z"),
                  ("ls-files", "--others", "--exclude-standard", "-z")):
         paths.update(os.fsdecode(value) for value in verify_lfs.git(project, *args).split(b"\0") if value)
-    return {relative: file_identity(project, relative) for relative in sorted(paths)}
+    # Some canonical assets are ordinary Git blobs despite matching an LFS
+    # attribute. The clean filter reports those exact committed bytes as dirty.
+    # They are source, not user edits; retain every other changed/untracked path.
+    return {relative: file_identity(project, relative) for relative in sorted(paths)
+            if canonical_raw_lfs_file(project, relative) is None}
 
 
 def verify_preserved(project: Path, manifest: dict) -> None:
@@ -157,13 +161,179 @@ def verify_preserved(project: Path, manifest: dict) -> None:
         raise Blocked("PRESERVED_USER_FILES_CHANGED")
 
 
+def canonical_raw_lfs_file(project: Path, relative: str) -> dict | None:
+    """Recognize only byte/mode-identical ordinary HEAD+index blobs under LFS."""
+    try:
+        record = verify_lfs.git(project, "ls-tree", "-z", "--long", "HEAD", "--", relative)
+        rows = [row for row in record.split(b"\0") if row]
+        if len(rows) != 1:
+            return None
+        metadata, name = rows[0].split(b"\t", 1)
+        mode, kind, oid, size = metadata.split()
+        if os.fsdecode(name) != relative or kind != b"blob" or mode not in (b"100644", b"100755"):
+            return None
+        index = verify_lfs.git(project, "ls-files", "--stage", "-z", "--", relative)
+        if index != mode + b" " + oid + b" 0\t" + name + b"\0":
+            return None  # A staged change never qualifies, even if work bytes match HEAD.
+        attribute = verify_lfs.git(project, "check-attr", "-z", "filter", "--", relative).split(b"\0")
+        if attribute != [name, b"filter", b"lfs", b""]:
+            return None
+        size = int(size)
+        if size <= 1024 and verify_lfs.pointer(verify_lfs.git(project, "cat-file", "blob", oid.decode())):
+            return None  # Actual LFS pointers/payloads keep normal filter semantics.
+        path = verify_lfs.safe_file(project, relative)
+        info = path.lstat()
+        if (not stat.S_ISREG(info.st_mode) or info.st_size != size
+                or bool(info.st_mode & stat.S_IXUSR) != (mode == b"100755")):
+            return None
+        actual = verify_lfs.git(project, "hash-object", "--no-filters", "--", relative).strip()
+        if actual != oid:
+            return None
+        return {"oid": oid.decode(), "size": size}
+    except (OSError, ValueError, RuntimeError):
+        return None
+
+
 def tracked_clean(project: Path) -> bool:
-    for args in (("diff", "--quiet"), ("diff", "--cached", "--quiet")):
-        code = subprocess.run(["git", "-C", str(project), *args],
-                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode
-        if code:
-            return False
-    return True
+    if subprocess.run(["git", "-C", str(project), "diff", "--cached", "--quiet"],
+                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode:
+        return False
+    try:
+        changed = verify_lfs.git(project, "diff", "--name-only", "-z").split(b"\0")
+        return all(canonical_raw_lfs_file(project, os.fsdecode(path)) is not None
+                   for path in changed if path)
+    except RuntimeError:
+        return False
+
+
+def raw_lfs_filter(manifest: Path) -> int:
+    """Git filter protocol v2; exact raw blobs survive, LFS keeps its filters."""
+    if manifest.is_symlink() or manifest.stat().st_uid != os.getuid():
+        return 2
+    allowed = read_json(manifest)
+    source, destination = sys.stdin.buffer, sys.stdout.buffer
+
+    def packet():
+        prefix = source.read(4)
+        if not prefix:
+            raise EOFError
+        size = int(prefix, 16)
+        if size == 0:
+            return None
+        if size < 4:
+            raise ValueError("invalid filter packet")
+        data = source.read(size - 4)
+        if len(data) != size - 4:
+            raise EOFError
+        return data
+
+    def section():
+        values = []
+        while (value := packet()) is not None:
+            values.append(value)
+        return values
+
+    def emit(value):
+        destination.write(f"{len(value) + 4:04x}".encode() + value)
+
+    def finish():
+        destination.write(b"0000")
+        destination.flush()
+
+    if section() != [b"git-filter-client\n", b"version=2\n"]:
+        return 2
+    emit(b"git-filter-server\n"); emit(b"version=2\n"); finish()
+    capabilities = section()
+    for capability in (b"capability=clean\n", b"capability=smudge\n"):
+        if capability in capabilities:
+            emit(capability)
+    finish()
+    while True:
+        try:
+            headers = dict(value.removesuffix(b"\n").split(b"=", 1) for value in section())
+        except EOFError:
+            return 0
+        command = headers.get(b"command")
+        relative = os.fsdecode(headers.get(b"pathname", b""))
+        entries = allowed.get(relative, []) if command == b"clean" else []
+        hashes = [(entry, hashlib.sha1(("blob " + str(entry["size"]) + "\0").encode()))
+                  for entry in entries]
+        # This command-scoped adapter is used only for the merge. Its private
+        # raw-blob spool is released per path; no persistent cache/config changes.
+        # Genuine LFS input streams into git-lfs rather than duplicating a large
+        # already-hydrated asset in /tmp while Git checks the working tree.
+        with tempfile.TemporaryFile() as content, tempfile.TemporaryFile() as filtered:
+            delegate = (subprocess.Popen(["git-lfs", command.decode(), "--", relative],
+                                         stdin=subprocess.PIPE, stdout=filtered)
+                        if not entries and command in (b"clean", b"smudge") else None)
+            pipe_failed = False
+            total = 0
+            while (chunk := packet()) is not None:
+                if delegate:
+                    if not pipe_failed:
+                        try:
+                            delegate.stdin.write(chunk)
+                        except BrokenPipeError:
+                            pipe_failed = True
+                else:
+                    content.write(chunk)
+                total += len(chunk)
+                for _, digest in hashes:
+                    digest.update(chunk)
+            content.seek(0)
+            raw = any(total == entry["size"] and digest.hexdigest() == entry["oid"]
+                      for entry, digest in hashes)
+            if delegate:
+                try:
+                    delegate.stdin.close()
+                except BrokenPipeError:
+                    pipe_failed = True
+                result = delegate.wait() or (1 if pipe_failed else 0)
+                filtered.seek(0)
+                output = filtered
+            elif raw:
+                result, output = 0, content
+            elif command in (b"clean", b"smudge"):
+                result = subprocess.run(["git-lfs", command.decode(), "--", relative],
+                                        stdin=content, stdout=filtered).returncode
+                filtered.seek(0)
+                output = filtered
+            else:
+                result = 2
+            if result:
+                emit(b"status=error\n"); finish()
+                continue
+            emit(b"status=success\n"); finish()
+            while chunk := output.read(60000):
+                emit(chunk)
+            finish()
+            finish()  # Empty trailing status keeps the successful status.
+
+
+def raw_lfs_merge_options(project: Path, manifest: Path, target: str) -> list[str]:
+    allowed = {}
+    changed = verify_lfs.git(project, "diff", "--name-only", "-z").split(b"\0")
+    for value in changed:
+        if not value:
+            continue
+        relative = os.fsdecode(value)
+        entry = canonical_raw_lfs_file(project, relative)
+        if entry is None:
+            raise Blocked("DIRTY_TRACKED_WORK_PROTECTED")
+        allowed[relative] = [entry]
+    if not allowed:
+        return []
+    for entry in verify_lfs.tree_entries(project, target):
+        if entry["path"] in allowed and entry["kind"] == "blob":
+            # A target pointer does not need an exception; a raw canonical
+            # successor does, so Git can refresh its stat cache consistently.
+            if entry["size"] > 1024 or not verify_lfs.pointer(
+                    verify_lfs.git(project, "cat-file", "blob", entry["oid"])):
+                allowed[entry["path"]].append({"oid": entry["oid"], "size": entry["size"]})
+    atomic_json(manifest, allowed)
+    helper = shlex.join([sys.executable, str(HERE / "provision_codespace.py"),
+                         "_raw_lfs_filter", str(manifest)])
+    return ["-c", "filter.lfs.process=" + helper]
 
 
 def workspace_path(path: Path) -> bool:
@@ -513,8 +683,13 @@ class Provisioner:
             if head != resolved:
                 # Command-scoped: keep user hooks on disk, but do not let a
                 # post-merge hook start an unbudgeted competing LFS download.
-                self.command(self.git("-c", "core.hooksPath=/dev/null", "merge", "--ff-only", "--no-overwrite-ignore", resolved),
-                             "git-fast-forward", timeout=300)
+                raw_filter = self.ctx.logs / "canonical-raw-clean.json"
+                try:
+                    options = raw_lfs_merge_options(self.ctx.project, raw_filter, resolved)
+                    self.command(self.git(*options, "-c", "core.hooksPath=/dev/null", "merge", "--ff-only", "--no-overwrite-ignore", resolved),
+                                 "git-fast-forward", timeout=300)
+                finally:
+                    raw_filter.unlink(missing_ok=True)
             if verify_lfs.commit_sha(self.ctx.project, "HEAD") != resolved:
                 raise Blocked("SOURCE_HEAD_MISMATCH")
             verify_preserved(self.ctx.project, manifest)
@@ -607,6 +782,8 @@ def start(context: Context, args) -> dict:
 
 def main() -> int:
     os.umask(0o077)
+    if len(sys.argv) == 3 and sys.argv[1] == "_raw_lfs_filter":
+        return raw_lfs_filter(Path(sys.argv[2]))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("mode", choices=("start", "status", "run"))
     parser.add_argument("--operation", required=True)

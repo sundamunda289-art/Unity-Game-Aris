@@ -380,6 +380,108 @@ class OrderingAndRecoveryTests(Fixture):
         self.assertEqual(ignored.read_bytes(), b"owner ignored asset must survive")
         self.assertFalse((self.repo / ".gitattributes").exists())
 
+    def raw_git_asset_target(self):
+        asset = self.repo / "ordinary.asset"
+        asset.write_bytes(b"ordinary committed Git asset\n")
+        git(self.repo, "add", "ordinary.asset")
+        git(self.repo, "commit", "-qm", "ordinary asset predates LFS attributes")
+        (self.repo / ".gitattributes").write_text("*.asset filter=lfs diff=lfs merge=lfs -text\n")
+        git(self.repo, "add", ".gitattributes")
+        git(self.repo, "commit", "-qm", "LFS pattern also covers ordinary blob")
+        self.sha = git(self.repo, "rev-parse", "HEAD")
+        canonical = self.root / "canonical"
+        subprocess.run(["git", "clone", "-q", str(self.repo), str(canonical)], check=True,
+                       stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                       env={**os.environ, "GIT_LFS_SKIP_SMUDGE": "1"})
+        new = b"canonical ordinary Git asset updated\n"
+        (canonical / "ordinary.asset").write_bytes(new)
+        git(canonical, "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false", "-c", "filter.lfs.clean=cat",
+            "add", "ordinary.asset")
+        git(canonical, "commit", "-qm", "canonical raw asset update")
+        target = git(canonical, "rev-parse", "HEAD")
+        git(self.repo, "lfs", "install", "--local", "--skip-smudge")
+        return canonical, target, asset, new
+
+    def test_exact_raw_git_asset_under_lfs_pattern_can_fast_forward(self):
+        canonical, target, asset, expected = self.raw_git_asset_target()
+        # Real Git LFS reports this canonical, byte-identical raw blob dirty.
+        self.assertEqual(subprocess.run(["git", "-C", str(self.repo), "diff", "--quiet"],
+                                        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL).returncode, 1)
+        self.assertEqual(git(self.repo, "hash-object", "--no-filters", "ordinary.asset"),
+                         git(self.repo, "rev-parse", "HEAD:ordinary.asset"))
+        self.assertTrue(provision.tracked_clean(self.repo))
+        (self.repo / "owner-note").write_bytes(b"keep owner work")
+        manifest = provision.preservation_manifest(self.repo)
+        self.assertEqual(set(manifest), {"owner-note"})
+        attributes = self.repo / ".git/info/attributes"
+        attributes.write_bytes(b"# owner attributes are preserved\n")
+        before_filter = git(self.repo, "config", "--get", "filter.lfs.process")
+        context = provision.Context(self.repo, "raw-git-ff", target)
+        context.home = self.root
+        runner = provision.Provisioner(context)
+        with mock.patch.object(provision, "PUBLIC", str(canonical)), \
+             mock.patch.object(provision, "workspace_path", return_value=True):
+            runner.source(manifest)
+        self.assertEqual(git(self.repo, "rev-parse", "HEAD"), target)
+        self.assertEqual(asset.read_bytes(), expected)
+        self.assertTrue(context.status()["source_ready"])
+        self.assertEqual(attributes.read_bytes(), b"# owner attributes are preserved\n")
+        self.assertEqual(git(self.repo, "config", "--get", "filter.lfs.process"), before_filter)
+        self.assertFalse((context.logs / "canonical-raw-clean.json").exists())
+        self.assertTrue(all(not row or row[:1] == "H" for row in git(self.repo, "ls-files", "-v").splitlines()))
+        asset.write_bytes(b"real owner edit must not be replaced\n")
+        self.assertFalse(provision.tracked_clean(self.repo))
+        self.assertIn("ordinary.asset", provision.preservation_manifest(self.repo))
+        with self.assertRaisesRegex(provision.Blocked, "DIRTY_TRACKED_WORK_PROTECTED"):
+            runner.require_source_idle()
+        self.assertEqual(asset.read_bytes(), b"real owner edit must not be replaced\n")
+
+    def test_raw_git_exception_never_hides_staged_or_mode_changes(self):
+        _, _, asset, _ = self.raw_git_asset_target()
+        original = asset.read_bytes()
+        asset.chmod(0o755)
+        self.assertFalse(provision.tracked_clean(self.repo))
+        asset.chmod(0o644)
+        asset.write_bytes(b"staged owner changes\n")
+        git(self.repo, "-c", "filter.lfs.process=", "-c", "filter.lfs.required=false", "-c", "filter.lfs.clean=cat",
+            "add", "ordinary.asset")
+        asset.write_bytes(original)
+        self.assertFalse(provision.tracked_clean(self.repo))
+        self.assertIn("ordinary.asset", provision.preservation_manifest(self.repo))
+
+    def test_raw_git_and_real_lfs_assets_fast_forward_together(self):
+        canonical, _, raw, expected_raw = self.raw_git_asset_target()
+        payload = b"actual large-file payload\n"
+        oid = hashlib.sha256(payload).hexdigest()
+        (canonical / "large.asset").write_text(
+            f"version https://git-lfs.github.com/spec/v1\noid sha256:{oid}\nsize {len(payload)}\n")
+        git(canonical, "add", "large.asset")
+        git(canonical, "commit", "-qm", "true LFS pointer alongside raw Git asset")
+        target = git(canonical, "rev-parse", "HEAD")
+        context = provision.Context(self.repo, "mixed-git-lfs", target)
+        context.home = self.root
+        runner = provision.Provisioner(context)
+        original = runner.command
+
+        def fetched(argv, name, **options):
+            if name == "lfs-fetch":
+                cache = context.gitdir / "lfs/objects" / oid[:2] / oid[2:4] / oid
+                cache.parent.mkdir(parents=True, exist_ok=True)
+                cache.write_bytes(payload)
+                return
+            return original(argv, name, **options)
+
+        runner.command = fetched
+        with mock.patch.object(provision, "PUBLIC", str(canonical)), \
+             mock.patch.object(provision, "workspace_path", return_value=True):
+            runner.source(provision.preservation_manifest(self.repo))
+        self.assertEqual(raw.read_bytes(), expected_raw)
+        self.assertEqual((self.repo / "large.asset").read_bytes(), payload)
+        self.assertTrue(context.status()["source_ready"])
+        (self.repo / "large.asset").write_bytes(b"owner changed real LFS asset\n")
+        self.assertFalse(provision.tracked_clean(self.repo))
+        self.assertIn("large.asset", provision.preservation_manifest(self.repo))
+
 
 class MemoryReporter:
     def __init__(self):

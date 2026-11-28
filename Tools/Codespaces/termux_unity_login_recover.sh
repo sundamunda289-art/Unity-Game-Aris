@@ -33,7 +33,7 @@ if [[ -z "$CS" ]]; then
   CS="$(jq -r '.[] | select(.state=="Available" and ((.repository // "") | endswith("/Unity-Game-Aris"))) | .name' "$TMP/machines.json")"
 fi
 [[ "$CS" =~ ^[A-Za-z0-9][A-Za-z0-9-]{2,119}$ ]] || fail 2 'Invalid Codespace name.'
-jq -e --arg machine "$CS" '.[] | select(.name==$machine and .state=="Available" and ((.repository // "") | endswith("/Unity-Game-Aris")))' \
+jq -e --arg machine "$CS" '[.[] | select(.name==$machine and .state=="Available" and ((.repository // "") | endswith("/Unity-Game-Aris")))] | length == 1' \
   "$TMP/machines.json" >/dev/null || fail 5 'The exact requested Codespace is not Available for this account.'
 if [[ -z "$SOURCE_SHA" ]]; then
   SOURCE_SHA="$(ghc api "repos/$REPO/git/ref/heads/main" --jq .object.sha 2>"$TMP/gh.err")" ||

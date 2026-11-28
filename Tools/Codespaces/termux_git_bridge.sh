@@ -50,7 +50,7 @@ MACHINE="${AARIS_CODESPACE_NAME:-}"
 GH_CONFIG_DIR="$WORKER" gh codespace list --limit 100 --json name,state,repository > "$TMP/machines.json"
 if [[ -n "$MACHINE" ]]; then
   [[ "$MACHINE" =~ ^[A-Za-z0-9][A-Za-z0-9-]{2,119}$ ]] || { echo AARIS_GIT_BRIDGE_INVALID_MACHINE; exit 10; }
-  jq -e --arg m "$MACHINE" --arg r "$CS_LOGIN/Unity-Game-Aris" --arg canonical "$REPO" '.[]|select(.name==$m and .state=="Available" and (.repository==$r or .repository==$canonical))' "$TMP/machines.json" >/dev/null || {
+  jq -e --arg m "$MACHINE" --arg r "$CS_LOGIN/Unity-Game-Aris" --arg canonical "$REPO" '[.[]|select(.name==$m and .state=="Available" and (.repository==$r or .repository==$canonical))]|length==1' "$TMP/machines.json" >/dev/null || {
     echo AARIS_GIT_BRIDGE_EXACT_MACHINE_NOT_READY; exit 11;
   }
 else
