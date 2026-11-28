@@ -307,9 +307,45 @@ class LinuxRunner:
 
     def auth(self):
         auth_path = self.profile / '.wrangler/config/default.toml'
-        if not (self.resume and auth_path.is_file()):
+        resumed_profile = self.resume and auth_path.is_file()
+        if not resumed_profile:
             self.run('BROWSER_LOGIN', self.wrangler + ['login', '--device', '--browser=false'], oauth=True)
-        identity = json_document(self.run('IDENTITY_VERIFY', self.wrangler + ['whoami', '--json']), dict)
+        for attempt in range(2):
+            # Wrangler returns nonzero for {"loggedIn":false}; refresh rejection
+            # details may only be in its private debug log. Use a fresh log so
+            # an earlier invalid_grant cannot misclassify today's network error.
+            fd, diagnostic = tempfile.mkstemp(prefix='identity-', suffix='.log', dir=self.logs)
+            os.close(fd)
+            saved = {key: self.environment.get(key) for key in ('WRANGLER_LOG_PATH', 'WRANGLER_WRITE_LOGS')}
+            self.environment.update(WRANGLER_LOG_PATH=diagnostic, WRANGLER_WRITE_LOGS='true')
+            try:
+                identity = json_document(self.run('IDENTITY_VERIFY', self.wrangler + ['whoami', '--json']), dict)
+            except Interrupted:
+                raise
+            except RunnerError:
+                captured = self.logs / 'identity_verify.log'
+                raw = captured.read_text(errors='replace') if captured.is_file() else ''
+                try:
+                    identity = json_document(ANSI.sub('', raw), dict)
+                except RunnerError:
+                    identity = {}
+                details = raw + '\n' + Path(diagnostic).read_text(errors='replace')
+                confirmed_invalid = (identity.get('loggedIn') is False or re.search(
+                    r'\bOAuth error:\s*invalid_grant\b|\bToken refresh failed:\s*invalid_grant\b|'
+                    r'"error"\s*:\s*"invalid_grant"|\bAuthentication error\s*\[code:\s*10000\]', details))
+                if not (resumed_profile and attempt == 0 and confirmed_invalid):
+                    raise
+                identity = {'loggedIn': False}
+            finally:
+                for key, value in saved.items():
+                    if value is None:
+                        self.environment.pop(key, None)
+                    else:
+                        self.environment[key] = value
+            if resumed_profile and attempt == 0 and identity.get('loggedIn') is False:
+                self.run('BROWSER_LOGIN', self.wrangler + ['login', '--device', '--browser=false'], oauth=True)
+                continue
+            break
         accounts = [a for a in identity.get('accounts', []) if isinstance(a, dict) and HEX32.fullmatch(str(a.get('id', '')))]
         if not identity.get('loggedIn') or not accounts:
             raise RunnerError('NO_AUTHORIZED_CLOUDFLARE_ACCOUNT', 28)

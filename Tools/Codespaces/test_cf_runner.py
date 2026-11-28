@@ -181,6 +181,70 @@ class DeploymentTests(Fixture):
         self.assertEqual(LINUX.NODE_RELEASES['x86_64'][1], 'fb870226119d47378fa9c92c4535389c72dae14fcc7b47e6fdcc82c43de5a547')
 
 class PrivacyTests(Fixture):
+    def resumed_auth_fixture(self, failure=None, identity=None, failure_output=None):
+        runner = LINUX.LinuxRunner({**self.environment, 'AARIS_CF_RESUME': '1'})
+        runner.wrangler = ['mock-wrangler']
+        auth_path = runner.profile / '.wrangler/config/default.toml'
+        auth_path.parent.mkdir(parents=True)
+        auth_path.write_text('oauth_token = "PRIVATE_TEST_TOKEN"\n')
+        LINUX.atomic_json(runner.op / 'account.json', {'account_id': 'd' * 32})
+        calls = []
+        def run(stage, argv, **kwargs):
+            calls.append(stage)
+            if stage == 'BROWSER_LOGIN':
+                return ''
+            if calls.count('IDENTITY_VERIFY') == 1:
+                if failure:
+                    (runner.logs / 'identity_verify.log').write_text(failure_output or 'PRIVATE_PROVIDER_DETAIL\n')
+                    Path(runner.environment['WRANGLER_LOG_PATH']).write_text(failure)
+                    raise LINUX.RunnerError('IDENTITY_VERIFY_FAILED', 1)
+                return json.dumps({'loggedIn': False})
+            return json.dumps(identity or {'loggedIn': True, 'accounts': [{'id': 'd' * 32}]})
+        runner.run = run
+        return runner, calls
+
+    def test_resumed_logged_out_profile_reauthorizes_once(self):
+        runner, calls = self.resumed_auth_fixture()
+        runner.auth()
+        self.assertEqual(calls, ['IDENTITY_VERIFY', 'BROWSER_LOGIN', 'IDENTITY_VERIFY'])
+        self.assertEqual(runner.account, 'd' * 32)
+
+    def test_nonzero_wrangler_logged_out_json_reauthorizes_once(self):
+        runner, calls = self.resumed_auth_fixture(failure='whoami unauthenticated',
+                                                  failure_output='{"loggedIn":false}\n')
+        runner.auth()
+        self.assertEqual(calls, ['IDENTITY_VERIFY', 'BROWSER_LOGIN', 'IDENTITY_VERIFY'])
+
+    def test_confirmed_refresh_rejection_reauthorizes_without_disclosing_log(self):
+        runner, calls = self.resumed_auth_fixture(failure='Token refresh failed: OAuth error: invalid_grant PRIVATE_TOKEN')
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            runner.auth()
+        self.assertEqual(calls.count('BROWSER_LOGIN'), 1)
+        self.assertNotIn('PRIVATE_TOKEN', output.getvalue())
+        self.assertNotIn('PRIVATE_PROVIDER_DETAIL', output.getvalue())
+
+    def test_refresh_network_failure_does_not_trigger_reauthorization(self):
+        runner, calls = self.resumed_auth_fixture(failure='Token refresh failed: fetch failed: ECONNRESET')
+        (runner.logs / 'old-identity.log').write_text('OAuth error: invalid_grant')
+        with self.assertRaises(LINUX.RunnerError):
+            runner.auth()
+        self.assertNotIn('BROWSER_LOGIN', calls)
+
+    def test_reauthorization_cannot_change_pinned_account(self):
+        runner, calls = self.resumed_auth_fixture(identity={'loggedIn': True, 'accounts': [{'id': 'e' * 32}]})
+        with self.assertRaises(LINUX.RunnerError) as raised:
+            runner.auth()
+        self.assertEqual(raised.exception.category, 'OPERATION_ACCOUNT_CHANGED')
+        self.assertEqual(calls.count('BROWSER_LOGIN'), 1)
+        self.assertEqual(json.loads((runner.op / 'account.json').read_text())['account_id'], 'd' * 32)
+
+    def test_reauthorization_is_not_repeated_when_new_login_stays_invalid(self):
+        runner, calls = self.resumed_auth_fixture(identity={'loggedIn': False})
+        with self.assertRaises(LINUX.RunnerError):
+            runner.auth()
+        self.assertEqual(calls.count('BROWSER_LOGIN'), 1)
+
     def test_resuming_operation_cannot_change_its_authorized_account(self):
         env = {**self.environment, 'AARIS_CF_RESUME': '1', 'AARIS_CF_ACCOUNT_ID': 'd' * 32}
         runner = LINUX.LinuxRunner(env)
