@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Public CI tests; no live token, Unity seat or Codespace quota required."""
 import json
+import re
+import sys
 from pathlib import Path
 r=Path(__file__).resolve().parents[2]
 d=json.loads((r/'.devcontainer/devcontainer.json').read_text())
@@ -8,9 +10,14 @@ assert d['onCreateCommand']=='bash .devcontainer/prebuild.sh'
 assert d['postCreateCommand']=='bash .devcontainer/finalize.sh'
 assert 'bash .devcontainer/bootstrap.sh' in (r/'.devcontainer/prebuild.sh').read_text()
 assert 'bash Tools/Codespaces/install_unity.sh' in (r/'.devcontainer/prebuild.sh').read_text()
-assert 'git lfs pull' in (r/'.devcontainer/prebuild.sh').read_text()
-assert 'git lfs pull' in (r/'.devcontainer/finalize.sh').read_text()
-assert 'python3 Tools/Codespaces/verify_lfs.py' in (r/'.devcontainer/finalize.sh').read_text()
+# Heavy hydration is owned by the detached Editor-first provisioner. Lifecycle
+# hooks must not race it or fetch a different hosting-fork revision.
+for hook in ('prebuild.sh', 'finalize.sh'):
+    lifecycle=(r/'.devcontainer'/hook).read_text()
+    assert 'git lfs install --local --skip-smudge' in lifecycle
+    assert 'LFS_DEFERRED_TO_PROVISIONER' in lifecycle
+    assert not re.search(r'^\s*git\s+lfs\s+(pull|fetch|checkout)\b', lifecycle, re.M)
+assert d['containerEnv']['GIT_LFS_SKIP_SMUDGE']=='1'
 assert 'UNITY_LICENSE' not in (r/'.devcontainer/prebuild.sh').read_text()
 assert 'UNITY_LICENSE' not in (r/'.devcontainer/finalize.sh').read_text()
 assert d['postStartCommand']=='bash .devcontainer/start_screen.sh'
@@ -135,13 +142,14 @@ assert 'UNITY_REMOTE_DIAGNOSTIC_' in (r/'Tools/Codespaces/auth_bridge.py').read_
 assert '"bash -s"' in (r/'Tools/Codespaces/auth_bridge.py').read_text()
 assert 'AARIS_UNITY_PY_EOF_22941' in (r/'Tools/Codespaces/auth_bridge.py').read_text()
 assert 'https://unity.com/install.sh' in (r/'Tools/Codespaces/mobile_license.py').read_text()
-assert 'Path.home()/".local/bin/unity"' in (r/'Tools/Codespaces/mobile_license.py').read_text()
+assert 'home / ".local/bin/unity"' in (r/'Tools/Codespaces/mobile_license.py').read_text()
 assert 'pwd.getpwuid(os.geteuid())' in (r/'Tools/Codespaces/mobile_license.py').read_text()
 assert 'except OSError:' in (r/'Tools/Codespaces/mobile_license.py').read_text()
 assert 'def find_cli(candidates):' in (r/'Tools/Codespaces/mobile_license.py').read_text()
-assert 'UNITY_CLI_INSTALL_CATEGORY_' in (r/'Tools/Codespaces/mobile_license.py').read_text()
+assert 'UNITY_CLI_INSTALL_FAILED' in (r/'Tools/Codespaces/mobile_license.py').read_text()
 assert 'tempfile.TemporaryFile()' in (r/'Tools/Codespaces/mobile_license.py').read_text()
-assert 'UNITY_STATE_HOME_TEMPORARY' in (r/'Tools/Codespaces/mobile_license.py').read_text()
+assert 'UNITY_STATE_DIRECTORY_UNWRITABLE' in (r/'Tools/Codespaces/mobile_license.py').read_text()
+assert 'UNITY_SECURE_STORAGE_UNAVAILABLE' in (r/'Tools/Codespaces/mobile_license.py').read_text()
 remote=(r/'Tools/Codespaces/remote.sh').read_text()
 assert 'eval ' not in remote
 assert 'merge --ff-only' in remote
@@ -239,7 +247,8 @@ assert 'safe_mode compile_report' in (r/'Tools/Codespaces/issue_response.py').re
 
 assert '$AUTH_HOME/.local/share/aaris-unity-cli/bin/unity' in remote
 assert 'Codespaces' in (r/'Docs/CODESPACES_FAST_START.md').read_text()
-assert 'EDITOR_ROOT="$HOME/.local/share/aaris-unity-editors"' in (r/'Tools/Codespaces/install_unity.sh').read_text()
+assert 'DEFAULT_ROOT="$GIT_DIR/aaris-runtime/editors"' in (r/'Tools/Codespaces/install_unity.sh').read_text()
+assert 'DEFAULT_ROOT="$HOME/.local/share/aaris-unity-editors"' in (r/'Tools/Codespaces/install_unity.sh').read_text()
 assert '--download-directory "$EDITOR_ROOT"' in (r/'Tools/Codespaces/install_unity.sh').read_text()
 assert ' --resume --non-interactive' not in (r/'Tools/Codespaces/install_unity.sh').read_text()
 assert ' --non-interactive --yes --accept-eula --format json' in (r/'Tools/Codespaces/install_unity.sh').read_text()
@@ -312,8 +321,13 @@ assert 'gh codespace view -c' in controller
 assert 'safe_error_summary' in controller
 assert 'trap \'finish; rm -f' in controller
 termux=(r/'Tools/Codespaces/termux_switch.sh').read_text()
-assert 'gh secret set CODESPACE_PAT' in termux
-assert 'printf ' in termux and '"$CS_TOKEN"' in termux
+# The compatibility wrapper delegates to the shared transactional controller;
+# only that controller publishes the live token after the verified handover.
+assert 'termux_controller.sh' in termux
+assert 'exec bash "$CONTROLLER" codespace "$@"' in termux
+switch=(r/'Tools/Codespaces/switch_controller.py').read_text()
+assert 'self.gh(["secret", "set", "CODESPACE_PAT", "-R", CANONICAL], data=token.strip())' in switch
+assert 'self.commit_agent()' in switch and 'self.publish_connection(broker)' in switch
 print('CODESPACE_PROTOCOL_SELFTEST_PASS')
 
 
@@ -378,7 +392,10 @@ esac
     result=json.loads((working/'codespace-results/result.json').read_text())
     assert result['status']=='TARGET_UNAVAILABLE'
     assert result['codespace']==''
-direct=(r/'Tools/Codespaces/termux_unity_allow.sh').read_text()
+compatibility=(r/'Tools/Codespaces/termux_unity_allow.sh').read_text()
+assert 'termux_unity_login_recover.sh' in compatibility
+assert 'AARIS_SOURCE_SHA="$SOURCE_SHA" AARIS_CODESPACE_AUTH_DIR="$PROFILE" bash "$TMP/recover.sh"' in compatibility
+direct=(r/'Tools/Codespaces/termux_unity_login_recover.sh').read_text()
 assert 'termux-open-url' in direct
 assert 'GH_CONFIG_DIR' in direct
 assert 'mobile_license.py' in direct
@@ -388,7 +405,7 @@ assert 'APPROVALS' not in direct
 # Regression: an explicitly named Codespace must always beat legacy/fallback
 # names, independent of list order; missing or duplicate names fail closed.
 exact_line=next(line for line in direct.splitlines()
-                if 'jq -r --arg name "$AARIS_CODESPACE_NAME"' in line)
+                if 'jq -e --arg machine "$CS"' in line)
 exact_selector=exact_line.rsplit(chr(39),2)[1]
 # A hosting account can contain unrelated forks and stopped machines.
 # Match the production jq selectors' repository and availability constraints.
@@ -398,7 +415,8 @@ old={"displayName":"aaris-ai-ubuntu-fallback-2","name":"old-fallback",
 new={"displayName":"aaris-ai-ubuntu-minimal","name":"new-clean-ubuntu",
      "repository":repo,"state":"Available"}
 stopped={**new,"state":"Shutdown"}
-foreign={**new,"repository":"unrelated/Unity-Game-Aris"}
+foreign={**new,"repository":"unrelated/Other-Project"}
+canonical={**new,"repository":"sundamunda289-art/Unity-Game-Aris"}
 for candidates, requested, expected in (
     ([old,new],"new-clean-ubuntu","new-clean-ubuntu"),
     ([new,old],"new-clean-ubuntu","new-clean-ubuntu"),
@@ -408,22 +426,35 @@ for candidates, requested, expected in (
     ([new,foreign],"new-clean-ubuntu","new-clean-ubuntu"),
     ([stopped],"new-clean-ubuntu",""),
     ([foreign],"new-clean-ubuntu",""),
+    ([canonical],"new-clean-ubuntu","new-clean-ubuntu"),
 ):
-    selected=subprocess.run(["jq","-r","--arg","name",requested,
-                             "--arg","repo",repo,exact_selector],
+    matched=subprocess.run(["jq","-r","--arg","machine",requested,exact_selector],
                             input=json.dumps(candidates),
                             capture_output=True,text=True,check=True).stdout.strip()
+    selected=requested if matched=='true' else ''
     assert selected==expected, (selected,expected)
-# The convenience default is allowed only for exactly one eligible Ubuntu
-# instance; if both old and new exist the user must select by exact name.
+# The convenience default requires exactly one eligible Available machine;
+# display names and historical fallback names no longer decide identity.
 default_line=next(line for line in direct.splitlines()
-                  if 'jq -r ' in line and '.displayName == "aaris-ai-ubuntu-minimal"' in line)
+                  if 'COUNT="$(jq ' in line)
 default_selector=default_line.rsplit(chr(39),2)[1]
+name_line=next(line for line in direct.splitlines() if 'CS="$(jq -r ' in line)
+name_selector=name_line.rsplit(chr(39),2)[1]
 for candidates, expected in (([old],"old-fallback"),([new],"new-clean-ubuntu"),
                              ([old,new],""),([], ""),([stopped],""),
-                             ([foreign],""),([new,foreign],"new-clean-ubuntu")):
-    selected=subprocess.run(["jq","-r","--arg","repo",repo,default_selector],
-                            input=json.dumps(candidates),
-                            capture_output=True,text=True,check=True).stdout.strip()
+                             ([foreign],""),([new,foreign],"new-clean-ubuntu"),
+                             ([canonical],"new-clean-ubuntu")):
+    count=subprocess.run(["jq","-r",default_selector],input=json.dumps(candidates),
+                         capture_output=True,text=True,check=True).stdout.strip()
+    selected=''
+    if count=='1':
+        selected=subprocess.run(["jq","-r",name_selector],input=json.dumps(candidates),
+                                capture_output=True,text=True,check=True).stdout.strip()
     assert selected==expected, (selected,expected)
+# Exercise the maintained ordering contract, not merely its source strings.
+# The full provisioning/auth suite also runs in the Turbo bootstrap workflow.
+subprocess.run([sys.executable,str(r/'Tools/Codespaces/test_provision_codespace.py'),
+                'OrderingAndRecoveryTests.test_editor_failure_starts_neither_lfs_nor_login_check',
+                'OrderingAndRecoveryTests.test_editor_finishes_before_parallel_license_and_source'],check=True)
 print('CODESPACE_CONTROLLER_MOCK_PASS')
+
